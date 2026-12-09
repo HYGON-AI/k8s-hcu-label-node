@@ -16,7 +16,7 @@ HCU Label Node 是一个 Kubernetes DaemonSet 组件，部署到集群各节点�
 | 驱动与运行时检测 | 执行 `/opt/hyhal/bin/hy-smi` 验证驱动可用（5 秒超时） |
 | 自动打标 | 为 HCU 节点设置 `hygon.com/hcu=true`，并可附加型号、算力单元数、显存、驱动版本等标签 |
 | 标签守护 | Watch 本节点对象，标签被误删或篡改时自动恢复；watch 中断后自动重建 |
-| 非 HCU 节点静默 | 无 HCU 或驱动未就绪时进程进入空闲等待，不反复崩溃重启 |
+| 非 HCU 节点静默 | 无 HCU 时进程保持空闲等待，不反复崩溃重启；驱动晚到时自动等待并在就绪后继续打标 |
 
 ## 架构概览
 
@@ -160,6 +160,15 @@ HCU exists in this node
 HCU driver loaded
 ```
 
+驱动尚未加载完成时，组件会按退避策略等待，而不是直接放弃：
+
+```
+HCU exists in this node
+HCU driver not ready yet, still waiting (elapsed 0s, checking every 10s)
+HCU driver not ready yet, still waiting (elapsed 2m0s, checking every 1m0s)
+HCU driver loaded after 3m0s, continuing initialization
+```
+
 非 HCU 节点常见日志：
 
 ```
@@ -168,15 +177,18 @@ HCU not exists in this node, idle
 
 ## 运行逻辑
 
-组件按以下顺序执行，硬件或驱动检测不通过则 **永久空闲**（`select {}`），Pod 保持 Running 但不打标：
+组件按以下顺序执行。节点上不存在 HCU 硬件时 **永久空闲**（`select {}`），不打标；驱动尚未就绪时则 **等待并重试**，因此 Pod 启动后才安装/加载的驱动仍会被感知：
 
 1. `lspci` 检测是否存在厂商 HCU 设备；不存在则空闲
 2. 从环境变量 `NODE_NAME` 读取节点名
 3. 预先设置 `hygon.com/hcu=true`（驱动就绪前）
-4. 执行 `/opt/hyhal/bin/hy-smi` 检测驱动是否加载；失败则空闲
-5. `dcgm.Init()` 初始化 DCGM；失败则空闲
+4. 执行 `/opt/hyhal/bin/hy-smi` 等待驱动加载：前 2 分钟每 10s 轮询一次，之后每 1 分钟，10 分钟后每 5 分钟
+5. `dcgm.Init()` 初始化 DCGM，失败则每 30s 重试直到成功
 6. 根据启动参数写入可选标签（`name` / `cu-count` / `vram` / `driver-version`）
 7. Watch 本节点，若标签被修改则重新写入；watch 通道关闭后自动重建
+8. 每 30s 复查一次驱动：掉线时保留标签，恢复后重新初始化 DCGM 再刷新标签
+
+等待驱动期间 Pod 保持 Running，驱动晚到的 HCU 节点无需重启 Pod 即可完成打标。驱动掉线期间有意保留标签：device-plugin 通过 `hygon.com/hcu=true` 做节点亲和，删除该标签可能导致 device-plugin 不再在该节点运行。
 
 节点名由 DaemonSet 通过 Downward API（`spec.nodeName`）注入环境变量 `NODE_NAME`。未注入时进程直接退出。
 
