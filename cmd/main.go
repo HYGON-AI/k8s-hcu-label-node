@@ -53,6 +53,118 @@ func idleForever() {
 	select {}
 }
 
+const (
+	// Driver wait backoff: poll every 10s for the first 2 minutes, every
+	// minute until 10 minutes, then every 5 minutes. A driver that shows up
+	// late must still be picked up, while one that never shows up must not
+	// keep the node busy polling forever.
+	driverWaitFastInterval = 10 * time.Second
+	driverWaitSlowInterval = time.Minute
+	driverWaitMaxInterval  = 5 * time.Minute
+	driverWaitFastPeriod   = 2 * time.Minute
+	driverWaitSlowPeriod   = 10 * time.Minute
+	// driverWaitHeartbeat bounds the silence while waiting, so a node stuck
+	// without a driver is still visible in the logs.
+	driverWaitHeartbeat = 30 * time.Minute
+
+	// dcgmRetryInterval is the delay between failed DCGM init attempts. Init
+	// already retries internally for up to a couple of minutes while device
+	// enumeration settles, so the outer loop can be slow.
+	dcgmRetryInterval = 30 * time.Second
+
+	// driverCheckInterval is how often the running component re-checks the
+	// driver, so a driver reload is noticed and the labels are refreshed.
+	driverCheckInterval = 30 * time.Second
+)
+
+// driverTransition reports what a driver probe changed.
+type driverTransition int
+
+const (
+	driverUnchanged driverTransition = iota
+	driverLost
+	driverRecovered
+)
+
+// driverMonitor remembers whether the driver was usable at the last probe.
+type driverMonitor struct {
+	ready bool
+}
+
+// observe records one probe result and reports whether the driver just went
+// away or just came back.
+func (m *driverMonitor) observe(up bool) driverTransition {
+	switch {
+	case up && !m.ready:
+		m.ready = true
+		return driverRecovered
+	case !up && m.ready:
+		m.ready = false
+		return driverLost
+	default:
+		return driverUnchanged
+	}
+}
+
+// driverWaitPlan returns the delay before the next driver check and the backoff
+// level, so callers can log only when the level changes.
+func driverWaitPlan(elapsed time.Duration) (time.Duration, int) {
+	switch {
+	case elapsed < driverWaitFastPeriod:
+		return driverWaitFastInterval, 0
+	case elapsed < driverWaitSlowPeriod:
+		return driverWaitSlowInterval, 1
+	default:
+		return driverWaitMaxInterval, 2
+	}
+}
+
+// waitForDriver blocks until check reports the HCU driver is usable, backing off
+// as the wait gets longer. It returns immediately when the driver is already
+// loaded, and never gives up: the driver may be installed long after the pod
+// starts.
+func waitForDriver(check func() bool, sleep func(time.Duration), now func() time.Time) {
+	start := now()
+	lastLevel := -1
+	var lastLog time.Time
+
+	for !check() {
+		elapsed := now().Sub(start)
+		interval, level := driverWaitPlan(elapsed)
+		if level != lastLevel || now().Sub(lastLog) >= driverWaitHeartbeat {
+			glog.Infof("HCU driver not ready yet, still waiting (elapsed %s, checking every %s)",
+				elapsed.Round(time.Second), interval)
+			lastLevel = level
+			lastLog = now()
+		}
+		sleep(interval)
+	}
+
+	if lastLog.IsZero() {
+		glog.Infoln("HCU driver loaded")
+	} else {
+		glog.Infof("HCU driver loaded after %s, continuing initialization",
+			now().Sub(start).Round(time.Second))
+	}
+}
+
+// initDCGM calls init until it succeeds. A failed attempt can leave partial
+// state behind, so shutdown runs between attempts.
+func initDCGM(init func() error, shutdown func() error, sleep func(time.Duration)) {
+	for attempt := 1; ; attempt++ {
+		err := init()
+		if err == nil {
+			if attempt > 1 {
+				glog.Infof("DCGM initialized after %d attempts", attempt)
+			}
+			return
+		}
+		glog.Errorf("DCGM init error (attempt %d): %v, retrying in %s", attempt, err, dcgmRetryInterval)
+		_ = shutdown()
+		sleep(dcgmRetryInterval)
+	}
+}
+
 func checkHCUStatus() bool {
 	cmd := exec.Command("bash", "-c", "lspci | grep Display | grep Chengdu || lspci | grep Co-processor | grep Chengdu")
 	output, err := cmd.Output()
@@ -153,16 +265,12 @@ func main() {
 		glog.Errorf("Label node error: %v", err)
 	}
 
-	if !checkHCUDriver() {
-		glog.Infoln("HCU driver not loaded, idle")
-		idleForever()
-	}
+	// The driver can show up after this pod starts (a separate installer, or a
+	// slow module load), so wait for it instead of going idle forever.
+	waitForDriver(checkHCUDriver, time.Sleep, time.Now)
 
-	glog.Infoln("HCU driver loaded")
-	if err := dcgm.Init(); err != nil {
-		glog.Errorf("DCGM init error: %v, idle", err)
-		idleForever()
-	}
+	// dcgm.Init also fails while the driver is still settling; keep retrying.
+	initDCGM(dcgm.Init, dcgm.ShutDown, time.Sleep)
 	defer dcgm.ShutDown()
 
 	expectedLabels := updateLabels(nodeName, *name, *cuCount, *vram, *driverVersion)
@@ -171,6 +279,12 @@ func main() {
 	if err != nil {
 		glog.Fatalf("Create clientset error: %v", err)
 	}
+
+	// The driver is usable at this point; the monitor notices if it goes away
+	// at runtime and brings DCGM and the labels back when it returns.
+	monitor := &driverMonitor{ready: true}
+	ticker := time.NewTicker(driverCheckInterval)
+	defer ticker.Stop()
 
 	// A watch ends on timeout or API server restart, so it must be re-established to keep guarding the labels
 	for {
@@ -186,37 +300,57 @@ func main() {
 			continue
 		}
 
-		expectedLabels = watchNode(watcher, nodeName, expectedLabels, *name, *cuCount, *vram, *driverVersion)
+		expectedLabels = watchNode(watcher, nodeName, expectedLabels, *name, *cuCount, *vram, *driverVersion, monitor, ticker.C)
 		// Avoid busy looping when the watch closes immediately
 		time.Sleep(time.Second)
 	}
 }
 
-// watchNode consumes watch events until the channel closes and returns the latest expected labels.
+// watchNode consumes watch events until the channel closes and returns the
+// latest expected labels. A periodic probe notices a driver reload that
+// happens at runtime and re-initializes DCGM before refreshing the labels.
 func watchNode(watcher watch.Interface, nodeName string, expectedLabels map[string]string,
-	name, cuCount, vram, driverVersion bool) map[string]string {
+	name, cuCount, vram, driverVersion bool, monitor *driverMonitor, ticks <-chan time.Time) map[string]string {
 	defer watcher.Stop()
 
-	for event := range watcher.ResultChan() {
-		if event.Type != watch.Modified {
-			continue
-		}
+	events := watcher.ResultChan()
+	for {
+		select {
+		case event, ok := <-events:
+			if !ok {
+				glog.Infoln("Watch channel closed, re-establishing...")
+				return expectedLabels
+			}
+			if event.Type != watch.Modified {
+				continue
+			}
 
-		node, ok := event.Object.(*v1.Node)
-		if !ok {
-			glog.Warningf("Unexpected watch object type %T", event.Object)
-			continue
-		}
+			node, ok := event.Object.(*v1.Node)
+			if !ok {
+				glog.Warningf("Unexpected watch object type %T", event.Object)
+				continue
+			}
 
-		for k, v := range expectedLabels {
-			if node.Labels[k] != v {
-				glog.Infof("Label %s changed (expected=%s, got=%s), resetting...", k, v, node.Labels[k])
+			for k, v := range expectedLabels {
+				if node.Labels[k] != v {
+					glog.Infof("Label %s changed (expected=%s, got=%s), resetting...", k, v, node.Labels[k])
+					expectedLabels = updateLabels(nodeName, name, cuCount, vram, driverVersion)
+					break
+				}
+			}
+		case <-ticks:
+			switch monitor.observe(checkHCUDriver()) {
+			case driverLost:
+				// Keep the labels: device-plugin schedules through the base
+				// label, so removing it could stop device-plugin on this node
+				// and leave the driver with nothing to register into.
+				glog.Warningln("HCU driver lost, keeping labels until it comes back")
+			case driverRecovered:
+				glog.Infoln("HCU driver is back, re-initializing DCGM and refreshing labels")
+				_ = dcgm.ShutDown()
+				initDCGM(dcgm.Init, dcgm.ShutDown, time.Sleep)
 				expectedLabels = updateLabels(nodeName, name, cuCount, vram, driverVersion)
-				break
 			}
 		}
 	}
-
-	glog.Infoln("Watch channel closed, re-establishing...")
-	return expectedLabels
 }

@@ -16,7 +16,7 @@ Default image: `harbor.sourcefind.cn:5443/hcu/admin/base/hcu-label-node:v3.0.3`
 | Driver and runtime detection | Runs `/opt/hyhal/bin/hy-smi` to verify the driver is usable (5 second timeout) |
 | Automatic labeling | Sets `hygon.com/hcu=true` on HCU nodes, and can additionally set model, compute unit count, VRAM and driver version labels |
 | Label guarding | Watches the local node object and restores labels when they are deleted or modified; re-establishes the watch after it is interrupted |
-| Silent on non-HCU nodes | When no HCU is present or the driver is not ready, the process idles instead of crash-looping |
+| Silent on non-HCU nodes | When no HCU is present the process idles instead of crash-looping; a driver that shows up later is waited for and labeled without restarting the Pod |
 
 ## Architecture Overview
 
@@ -159,6 +159,15 @@ HCU exists in this node
 HCU driver loaded
 ```
 
+When the driver is still loading, the component waits and polls with backoff instead of giving up:
+
+```
+HCU exists in this node
+HCU driver not ready yet, still waiting (elapsed 0s, checking every 10s)
+HCU driver not ready yet, still waiting (elapsed 2m0s, checking every 1m0s)
+HCU driver loaded after 3m0s, continuing initialization
+```
+
 Common log on a non-HCU node:
 
 ```
@@ -167,15 +176,18 @@ HCU not exists in this node, idle
 
 ## Runtime Behavior
 
-The component runs through the following steps. If the hardware or driver check fails it **idles forever** (`select {}`), and the Pod stays Running without applying labels:
+The component runs through the following steps. If no HCU hardware is present it **idles forever** (`select {}`) and never touches the labels. If the driver is not ready yet it **waits and retries** instead of giving up, so a driver installed after the Pod starts is still picked up:
 
 1. Detect vendor HCU devices with `lspci`; idle if none are present
 2. Read the node name from the `NODE_NAME` environment variable
 3. Pre-set `hygon.com/hcu=true` (before the driver is ready)
-4. Run `/opt/hyhal/bin/hy-smi` to check whether the driver is loaded; idle on failure
-5. Initialize DCGM with `dcgm.Init()`; idle on failure
+4. Run `/opt/hyhal/bin/hy-smi` until the driver is loaded, polling every 10s for the first 2 minutes, every minute up to 10 minutes, then every 5 minutes
+5. Initialize DCGM with `dcgm.Init()`, retrying every 30s until it succeeds
 6. Write the optional labels according to the startup flags (`name` / `cu-count` / `vram` / `driver-version`)
 7. Watch the local node and rewrite the labels if they are modified; re-establish the watch after the channel closes
+8. Re-check the driver every 30s: if it goes away the labels are kept as-is, and when it comes back DCGM is re-initialized before the labels are refreshed
+
+The Pod stays Running throughout the driver wait, so an HCU node whose driver comes up later is labeled without restarting the Pod. The labels are deliberately kept while the driver is down: device-plugin schedules through `hygon.com/hcu=true`, so removing it could stop device-plugin from running on that node.
 
 The node name is injected into the `NODE_NAME` environment variable by the DaemonSet through the Downward API (`spec.nodeName`). The process exits immediately if it is not injected.
 
